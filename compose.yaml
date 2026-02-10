@@ -1,65 +1,93 @@
 services:
   ###########################################################################
-  # postgres database
+  # postgres database with pgvector
+  # docker compose exec -it postgres psql -U postgres -d postgres
+  # psql -U postgres -d postgres -h localhost
+  # Commands:  \l , \c postgres ,  \dn, \du, \dt, \df, \dv, \d+ account
   ###########################################################################
   postgres:
-    image: postgres:17
+    image: timescale/timescaledb:latest-pg18-oss
     hostname: postgres
     container_name: postgres
     restart: unless-stopped
-    command: >
-      -c ssl=on
-      -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem
-      -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
+    command: |
+      postgres
       -c wal_level=logical
-      -c max_wal_senders=1
-      -c max_replication_slots=1
-    ports:
-      - '5432:5432'
+      -c max_wal_senders=10
+      -c max_replication_slots=10
+      -c max_connections=200
     environment:
-      POSTGRES_DB: postgres
-      POSTGRES_USER: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-    volumes:
-      - pg_data:/var/lib/postgresql/data
-#      - ./config/postgres/initdb.d/:/docker-entrypoint-initdb.d/
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB -q']
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB -q"]
       interval: 60s
       start_period: 1m
       start_interval: 10s
       timeout: 15s
       retries: 5
+    ports:
+      - "5432:5432"
+    volumes:
+      - type: volume
+        source: pg_data
+        target: /var/lib/postgresql
+        read_only: false
+      # - ./config/postgres/init-database.sh:/docker-entrypoint-initdb.d/init-data.sh:Z
   ###########################################################################
   # minio
+  # docker compose exec -it minio
+  #
   # create the `tansu` and `warehouse` buckets
   # with "public" policy at: http://localhost:9001/buckets
   # or: mc mb local/tansu && mc mb local/warehouse
+  #
+  # SERVICE URLS:
+  #   MinIO API:      http://localhost:9000
+  #   MinIO Console:  http://localhost:9001 (minioadmin/minioadmin)
   ###########################################################################
   minio:
-    image: bitnami/minio:2025.4.22
+    image: minio/minio:latest
     hostname: minio
     container_name: minio
-    restart: unless-stopped
-    volumes:
-      - minio:/bitnami/minio/data
+    restart: always
+    profiles: [optional]
+    command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: ${S3_ACCESS_KEY_ID}
-      MINIO_ROOT_PASSWORD: ${S3_SECRET_ACCESS_KEY}
-      MINIO_DEFAULT_BUCKETS: ${MINIO_DEFAULT_BUCKETS:-tansu:public,warehouse:public}
-      # MINIO_DOMAIN: minio
-      MINIO_SKIP_CLIENT: "yes"
-      MINIO_PROMETHEUS_AUTH_TYPE: public
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
     ports:
-      - '9000:9000'
-      - '9001:9001'
+      - "${MINIO_API_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
     healthcheck:
-      test: ['CMD', 'mc', 'ready', 'local']
-      interval: 60s
-      start_period: 1m
-      start_interval: 10s
-      timeout: 15s
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
       retries: 5
+    depends_on:
+      traefik:
+        condition: service_healthy
+  minio-init:
+    image: minio/mc:latest
+    profiles: [optional]
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set myminio http://minio:9000 $${MINIO_ROOT_USER:-minioadmin} $${MINIO_ROOT_PASSWORD:-minioadmin};
+      mc mb myminio/$${MINIO_BUCKET:-tansu} --ignore-existing;
+      mc anonymous set download myminio/$${MINIO_BUCKET:-tansu};
+      echo 'MinIO bucket created and configured';
+      exit 0;
+      "
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-tansu}
   ###########################################################################
   # iceberg catalog
   # http://localhost:8181/v1/config?warehouse=warehouse
@@ -67,7 +95,7 @@ services:
   # http://localhost:8181/v1/namespaces/warehouse/tables/employee
   ###########################################################################
   iceberg:
-    image: apache/iceberg-rest-fixture:1.9.0
+    image: apache/iceberg-rest-fixture:1.10.1
     hostname: iceberg
     container_name: iceberg
     restart: unless-stopped
@@ -131,7 +159,7 @@ services:
   # Docs: https://github.com/redpanda-data/console/blob/master/docs/features/protobuf.md
   ###########################################################################
   console:
-    image: redpandadata/console:v3.1.0
+    image: redpandadata/console:v3.5.1
     hostname: console
     container_name: console
     environment:
@@ -196,7 +224,7 @@ services:
   # ClickHouse Playground: http://localhost:8123/play
   ###########################################################################
   clickhouse:
-    image: clickhouse/clickhouse-server:25.4-alpine
+    image: dhi.io/clickhouse-server:26.1-debian13-dev
     hostname: clickhouse
     container_name: clickhouse
     profiles: [optional]
@@ -226,7 +254,7 @@ services:
   # prometheus
   ###########################################################################
   prometheus:
-    image: prom/prometheus:v3.3.1
+    image: dhi.io/prometheus:3.9
     hostname: prometheus
     container_name: prometheus
     restart: unless-stopped
@@ -253,7 +281,7 @@ services:
   # grafana
   ###########################################################################
   grafana:
-    image: grafana/grafana:11.6.1
+    image: dhi.io/grafana:12-debian13-dev
     hostname: prometheus
     container_name: prometheus
     restart: unless-stopped
